@@ -1,0 +1,200 @@
+# Продакшен-стек для VPS. Образы собираются не здесь, а локально или в GitHub Actions
+# и скачиваются из реестра (см. deploy/README.md). Настройки и секреты берутся из deploy/.env.
+#
+#   docker compose pull && docker compose up -d
+#
+# Наружу открыты только 80/443 (Caddy). Gateway и Eureka доступны только с самого сервера
+# (127.0.0.1), снаружи к ним можно подключиться через ssh-туннель.
+
+x-java: &java
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+# Общие переменные бизнес-сервисов. Ключи вида SPRING_* и SERVER_* Spring читает сам,
+# остальные подставляются в ${...} из events-config-repo.
+x-env: &env
+  CONFIG_SERVER_URL: http://config-server:8888
+  EUREKA_URL: http://discovery-server:8761/eureka/
+  EUREKA_PREFER_IP: "true"
+  DB_HOST: postgres
+  DB_PASSWORD: ${DB_PASSWORD:?задайте DB_PASSWORD в .env}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_USERNAME: events
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?задайте RABBITMQ_PASSWORD в .env}
+  JWT_SECRET: ${JWT_SECRET:?задайте JWT_SECRET в .env}
+  FRONTEND_URL: ${FRONTEND_URL:?задайте FRONTEND_URL в .env}
+  JPA_SHOW_SQL: "false"
+  # экономия памяти: меньше потоков и соединений с базой
+  SERVER_TOMCAT_THREADS_MAX: "20"
+  SPRING_DATASOURCE_HIKARI_MAXIMUMPOOLSIZE: "4"
+  JAVA_TOOL_OPTIONS: >-
+    -Xms32m -Xmx128m -Xss512k
+    -XX:MaxMetaspaceSize=160m -XX:ReservedCodeCacheSize=32m -XX:MaxDirectMemorySize=48m
+    -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
+
+x-after-discovery: &after-discovery
+  config-server: { condition: service_healthy }
+  discovery-server: { condition: service_healthy }
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    # настройки под маленький сервер
+    command: postgres -c shared_buffers=48MB -c max_connections=40 -c work_mem=2MB
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 10s
+      retries: 10
+
+  rabbitmq:
+    image: docker.io/library/rabbitmq:4-alpine
+    restart: unless-stopped
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: events
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+      # один планировщик и без активного ожидания: на 1 vCPU Erlang иначе зря жжёт процессор
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 1:1 +sbwt none +sbwtdcpu none +sbwtdio none"
+    volumes:
+      - rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  config-server:
+    <<: *java
+    image: ${REGISTRY}/events-config-server:${TAG:-latest}
+    environment:
+      # клон events-config-repo на сервере (git pull в нём меняет настройки без пересборки)
+      CONFIG_LOCAL_URI: file:///config-repo
+      JAVA_TOOL_OPTIONS: >-
+        -Xms32m -Xmx96m -Xss512k -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=24m
+        -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
+    volumes:
+      - ${CONFIG_REPO_PATH:-../../events-config-repo}:/config-repo:ro
+    # в образе нет curl, поэтому запрос к /actuator/health делается средствами bash
+    healthcheck: &health
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8888 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 15s
+      timeout: 5s
+      start_period: 180s
+      retries: 10
+
+  discovery-server:
+    <<: *java
+    image: ${REGISTRY}/events-discovery-server:${TAG:-latest}
+    ports:
+      - "127.0.0.1:8761:8761"
+    environment:
+      JAVA_TOOL_OPTIONS: >-
+        -Xms32m -Xmx96m -Xss512k -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=24m
+        -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:+ExitOnOutOfMemoryError
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8761 && printf 'GET /actuator/health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+
+  user-service:
+    <<: *java
+    image: ${REGISTRY}/events-user-service:${TAG:-latest}
+    environment:
+      <<: *env
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?задайте ADMIN_PASSWORD в .env}
+    depends_on:
+      <<: *after-discovery
+      postgres: { condition: service_healthy }
+
+  event-service:
+    <<: *java
+    image: ${REGISTRY}/events-event-service:${TAG:-latest}
+    environment: *env
+    depends_on:
+      <<: *after-discovery
+      postgres: { condition: service_healthy }
+
+  booking-service:
+    <<: *java
+    image: ${REGISTRY}/events-booking-service:${TAG:-latest}
+    environment: *env
+    depends_on:
+      <<: *after-discovery
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  notification-service:
+    <<: *java
+    image: ${REGISTRY}/events-notification-service:${TAG:-latest}
+    environment:
+      <<: *env
+      MAIL_HOST: ${MAIL_HOST:?задайте MAIL_HOST в .env}
+      MAIL_PORT: ${MAIL_PORT:-587}
+      MAIL_USERNAME: ${MAIL_USERNAME:-}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+      MAIL_SMTP_AUTH: ${MAIL_SMTP_AUTH:-true}
+      MAIL_SMTP_STARTTLS: ${MAIL_SMTP_STARTTLS:-true}
+      MAIL_FROM: ${MAIL_FROM:?задайте MAIL_FROM в .env}
+    depends_on:
+      <<: *after-discovery
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  ticket-pass-service:
+    <<: *java
+    image: ${REGISTRY}/events-ticket-pass-service:${TAG:-latest}
+    environment:
+      <<: *env
+      TICKET_PASS_SECRET: ${TICKET_PASS_SECRET:?задайте TICKET_PASS_SECRET в .env}
+    depends_on: *after-discovery
+
+  reminder-service:
+    <<: *java
+    image: ${REGISTRY}/events-reminder-service:${TAG:-latest}
+    environment: *env
+    depends_on:
+      <<: *after-discovery
+      rabbitmq: { condition: service_healthy }
+
+  api-gateway:
+    <<: *java
+    image: ${REGISTRY}/events-api-gateway:${TAG:-latest}
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment: *env
+    depends_on: *after-discovery
+
+  frontend:
+    image: ${REGISTRY}/events-frontend:${TAG:-latest}
+    restart: unless-stopped
+    depends_on: [api-gateway]
+
+  # HTTPS: сам получает и продлевает сертификат Let's Encrypt для DOMAIN
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOMAIN: ${DOMAIN:?задайте DOMAIN в .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [frontend]
+
+volumes:
+  pgdata:
+  rabbitmq:
+  caddy_data:
+  caddy_config:

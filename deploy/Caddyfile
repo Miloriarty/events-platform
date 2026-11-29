@@ -1,0 +1,5 @@
+# DOMAIN из .env. Пока домена нет, можно поставить DOMAIN=:80, тогда сайт откроется по IP без HTTPS.
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy frontend:80
+}

@@ -15,7 +15,6 @@ public record EventInfo(
         Integer maxParticipants,
         BigDecimal minTicketPrice
 ) {
-    // null: ответ event-service старой версии, ограничения еще нет
     public boolean accepts(BigDecimal ticketPrice) {
         return minTicketPrice == null || ticketPrice.compareTo(minTicketPrice) >= 0;
     }

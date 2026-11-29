@@ -5,3 +5,6 @@
 target
 /*/target
 
+
+# секреты для docker compose на сервере
+.env
